@@ -2,16 +2,13 @@
 
 using namespace std;
 
-int main()
-{
-    const int LIMIT = 5;
+int main() {
+    [[maybe_unused]] const int LIMIT = 5;
     int count = 0;
     bool isRunning = false;
-    do
-    {
+    do {
         count++;
-        if (((count >= 2) && (!isRunning)))
-        {
+        if (((count >= 2) && (!isRunning))) {
             isRunning = true;
         }
     } while (((count < LIMIT) && isRunning));

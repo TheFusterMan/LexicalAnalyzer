@@ -1,5 +1,6 @@
 # test_semantic.py
 import unittest
+import pytest
 from analizer import Analizer
 from parser import Parser
 from semantic_analyzer import SemanticAnalyzer, SemanticError
@@ -7,10 +8,27 @@ from semantic_analyzer import SemanticAnalyzer, SemanticError
 
 def run_semantic_check(code: str):
     """Вспомогательная функция: прогон цепочки Лексер -> Парсер -> Семантика"""
-    tokens = Analizer().tokenize(code)
-    ast = Parser(tokens).parse()
+    lexer = Analizer()
+    ast = Parser(lexer.tokenize(code), lexer.token_lines).parse()
     analyzer = SemanticAnalyzer()
     analyzer.analyze(ast)
+
+
+@pytest.mark.parametrize(('statement', 'message'), [
+    ('int a = 1,\n a = 2;', 'Строка 4: Повторное объявление'),
+    ('int a = 1,\n b = sc.next().charAt();', 'Строка 4:.*ожидалось аргументов'),
+    ('char b = sc.next().charAt(1.5);', "Строка 3:.*типа 'int'"),
+    ('sc.next(1);', 'Строка 3:.*ожидалось аргументов'),
+    ('new Random().nextInt(true);', "Строка 3:.*типа 'int'"),
+    ('Random r = new Random(1, 2);', 'Строка 3:.*ожидалось аргументов'),
+    ('Scanner other = new Scanner(1);', "Строка 3:.*типа 'InputStream'"),
+    ('int value = (int) true;', "Строка 3: Нельзя привести тип"),
+    ('int[] a = new int[2.0];', 'Строка 3: Размерность массива'),
+])
+def test_feature_errors_report_source_line(statement, message):
+    source = f'class Main {{ static void main(String[] args) {{\nScanner sc = new Scanner(System.in);\n{statement}\n}} }}'
+    with pytest.raises(SemanticError, match=message):
+        run_semantic_check(source)
 
 
 class TestSemanticAnalyzer(unittest.TestCase):

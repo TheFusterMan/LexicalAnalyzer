@@ -10,7 +10,8 @@ from ast_structures import (
     MethodDeclaration, VariableDeclaration, ConstantDeclaration,
     Assignment, MethodCall, WhileStatement, DoWhileStatement,
     ForStatement, IfStatement, Block, BinaryOperation,
-    NumberLiteral, StringLiteral, CharLiteral, Identifier, ReturnStatement
+    NumberLiteral, StringLiteral, CharLiteral, Identifier, ReturnStatement,
+    DeclarationGroup, CastExpression,
 )
 
 
@@ -29,6 +30,28 @@ def parse_code(code: str) -> Program:
     tokens = analizer.tokenize(code)
     parser = Parser(tokens)
     return parser.parse()
+
+
+def test_numeric_token_pairs_and_lines(lexer):
+    tokens = lexer.tokenize('/* heading\n */\ndouble x = .5, y = 1., z = 2e-3;')
+    assert all(isinstance(token, tuple) and len(token) == 2 for token in tokens)
+    assert [token for token in tokens if token[0] == 'NUMBER'] == [
+        ('NUMBER', '.5'), ('NUMBER', '1.'), ('NUMBER', '2e-3'),
+    ]
+    assert lexer.token_lines == [3] * len(tokens)
+
+
+def test_grouped_declarators_preserve_dimensions_and_lines(lexer):
+    tokens = lexer.tokenize("int a = (int) .5,\n b[][], c = a;")
+    group = Parser(tokens, lexer.token_lines).parse().statements[0]
+    assert isinstance(group, DeclarationGroup)
+    a, b, c = group.declarations
+    assert [(d.name, d.var_type, d._line) for d in (a, b, c)] == [
+        ('a', 'int', 1), ('b', 'int[][]', 2), ('c', 'int', 2),
+    ]
+    assert isinstance(a.value, CastExpression)
+    assert a.value.target_type == 'int'
+    assert c.value == Identifier('a')
 
 
 # =====================================================================

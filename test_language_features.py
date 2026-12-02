@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 from contextlib import redirect_stdout
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +16,7 @@ from ast_structures import (
 )
 from generator import Generator
 from parser import Parser
+from semantic_analyzer import SemanticAnalyzer
 
 
 def parse(code):
@@ -409,3 +411,63 @@ def test_main_array_arguments(cpp_compiler, tmp_path):
     result = subprocess.run([str(executable), 'one', 'two'], capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stderr
     assert result.stdout == '2\none\ntwo\n'
+
+
+def translate_and_run(java, cpp_compiler, tmp_path, stdin=''):
+    lexer = Analizer()
+    ast = Parser(lexer.tokenize(java), lexer.token_lines).parse()
+    SemanticAnalyzer().analyze(ast)
+    executable = compile_cpp(cpp_compiler, tmp_path, Generator().generate(ast))
+    result = subprocess.run([str(executable)], input=stdin, capture_output=True, text=True, timeout=5)
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+@pytest.mark.parametrize('name,stdin,expected', [
+    ('OK_comman_parser', '', '2\n'),
+    ('OK_matrix_sum', '', '100\n'),
+    ('UNSATISFIED_basic_calculator', '8 2 /\n',
+     'Enter the numbers:\nEnter the operator (+, -, *, /):\nThe final result:\n8.0 / 2.0 = 4.0\n'),
+    ('UNSATISFIED_basic_calculator', '8 0 /\n',
+     'Enter the numbers:\nEnter the operator (+, -, *, /):\nDivision by zero is not allowed.\n'),
+    ('UNSATISFIED_binary_search', '4\n1 2 3 4\n3\n',
+     'Enter number of elements:\nEnter 4 integers\nEnter the search value:\n3 found at location 3.\n'),
+    ('UNSATISFIED_fibonachi', '',
+     '0 1 1 2 3 5 8 13 21 34 55 89 144 233 377 610 987 1597 2584 4181'),
+])
+def test_java_examples_across_full_pipeline(cpp_compiler, tmp_path, name, stdin, expected):
+    java = (Path(__file__).parent / 'test_files' / f'{name}.java').read_text(encoding='utf-8')
+    assert translate_and_run(java, cpp_compiler, tmp_path, stdin) == expected
+
+
+def test_dice_results_have_expected_range_count_and_sum(cpp_compiler, tmp_path):
+    java = (Path(__file__).parent / 'test_files' / 'UNSATISFIED_dice_sumulator.java').read_text(encoding='utf-8')
+    result = translate_and_run(java, cpp_compiler, tmp_path, '16\n')
+    match = re.fullmatch(r'Enter the no of dice :Hey User!you Rolled\n((?:[1-6] ){16}) total (\d+)\n \n', result)
+    assert match, result
+    assert sum(map(int, match[1].split())) == int(match[2])
+
+
+def test_group_scope_cpp_keyword_cast_and_chained_calls(cpp_compiler, tmp_path):
+    java = '''
+        class Main {
+            static void main(String[] args) {
+                Scanner sc = new Scanner(System.in);
+                int java_operator_0 = 9, operator = (int) -2.9, values[] = {operator, java_operator_0};
+                for (int index = 0, limit = values.length; index < limit; ++index) {
+                    System.out.println(values[index]);
+                }
+                for (int n = 0, one[] = {5}; n < one.length; ++n) System.out.println(one[n]);
+                int index = (int) 1e20;
+                System.out.println(index);
+                String rest = sc.nextLine();
+                System.out.println(rest.length());
+                System.out.println(sc.next().equals("check"));
+                System.out.println(sc.next().charAt(1));
+                Random random = new Random(0);
+                System.out.println(random.nextInt(6));
+                System.out.println(random.nextInt(8));
+            }
+        }
+    '''
+    assert translate_and_run(java, cpp_compiler, tmp_path, '\ncheck cat\n') == '-2\n9\n5\n2147483647\n0\ntrue\na\n0\n6\n'

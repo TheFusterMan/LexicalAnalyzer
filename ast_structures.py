@@ -51,6 +51,12 @@ class UnaryOperation(ASTNode):
 
 
 @dataclass
+class CastExpression(ASTNode):
+    target_type: str
+    operand: ASTNode
+
+
+@dataclass
 class TernaryOperation(ASTNode):
     condition: ASTNode
     true_expr: ASTNode
@@ -107,6 +113,11 @@ class ConstantDeclaration(ASTNode):
     name: str
     value: ASTNode
     modifiers: List[str] = field(default_factory=list)
+
+
+@dataclass
+class DeclarationGroup(ASTNode):
+    declarations: List[Union[VariableDeclaration, ConstantDeclaration]]
 
 
 @dataclass

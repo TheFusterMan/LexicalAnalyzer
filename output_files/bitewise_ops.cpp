@@ -5,8 +5,7 @@
 using namespace std;
 
 template <typename T, typename U>
-auto java_unsigned_shift(T value, U count) -> decltype(+value)
-{
+auto java_unsigned_shift(T value, U count) -> decltype(+value) {
     using Result = decltype(+value);
     using Unsigned = typename std::make_unsigned<Result>::type;
     constexpr unsigned int mask = sizeof(Result) * CHAR_BIT - 1;
@@ -14,14 +13,12 @@ auto java_unsigned_shift(T value, U count) -> decltype(+value)
 }
 
 template <typename T, typename U>
-T &java_unsigned_shift_assign(T &value, U count)
-{
+T& java_unsigned_shift_assign(T& value, U count) {
     value = static_cast<T>(java_unsigned_shift(value, count));
     return value;
 }
 
-int main()
-{
+int main() {
     int a = 12;
     int b = 25;
     (std::cout << std::boolalpha << (a & b) << std::endl);

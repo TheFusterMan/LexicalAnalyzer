@@ -177,12 +177,7 @@ class Parser:
                 return self.parse_constructor_declaration(modifiers)
             if self.is_method_declaration():
                 return self.parse_method_declaration(modifiers)
-            declaration = self.parse_variable_declaration(modifiers)
-            if 'final' in modifiers:
-                if declaration.value is None:
-                    raise self.syntax_error("Для final требуется инициализатор")
-                return ConstantDeclaration(declaration.var_type, declaration.name, declaration.value, modifiers)
-            return declaration
+            return self.parse_variable_declaration(modifiers)
 
         if token[0] == 'TYPE' or self.is_method_declaration() or self.is_variable_declaration():
             if self.is_method_declaration():
@@ -225,7 +220,7 @@ class Parser:
         if token[0] == 'KEYWORD' and token[1] == 'const':
             return self.parse_constant_declaration()
 
-        if token[0] == 'IDENTIFIER' or token[1] in ('++', '--', '(', 'this'):
+        if token[0] in ('IDENTIFIER', 'STRING_LITERAL') or token[1] in ('++', '--', '(', 'this', 'new'):
             return self.parse_assignment_or_method_call()
 
         raise self.syntax_error(f"Неизвестное начало выражения: {token}")
@@ -269,7 +264,8 @@ class Parser:
 
         body = []
         while self.current_token() and self.current_token()[1] != '}':
-            body.append(self.parse_statement(in_class=True))
+            member = self.parse_statement(in_class=True)
+            body.extend(member.declarations if isinstance(member, DeclarationGroup) else [member])
 
         self.consume('DELIMITER', '}')
         return ClassDeclaration(modifiers, name, body)
@@ -357,8 +353,8 @@ class Parser:
 
         init = None
         if self.current_token() and self.current_token()[1] != ';':
-            if self.current_token()[0] == 'TYPE' or self.is_variable_declaration():
-                init = self.parse_variable_declaration_no_semi()
+            if self.current_token()[0] == 'TYPE' or self.at('final') or self.is_variable_declaration():
+                init = self.parse_variable_declaration_no_semi(self.parse_modifiers())
             else:
                 init = self.parse_assignment_or_expression_no_semi()
         self.consume('DELIMITER', ';')
@@ -384,17 +380,34 @@ class Parser:
             self.loop_depth -= 1
 
     def parse_variable_declaration_no_semi(self, modifiers=None):
-        line = self.current_line()
-        var_type = self.parse_type()
-        var_name = self.consume('IDENTIFIER')[1]
-        var_type += self.parse_array_suffix()
-        value = None
-        if self.current_token() and self.current_token()[1] == '=':
-            self.consume('OPERATOR', '=')
-            value = self.parse_initializer(var_type)
-        node = VariableDeclaration(var_type, var_name, value, modifiers or [])
-        node._line = line
-        return node
+        modifiers = modifiers or []
+        start_line = self.current_line()
+        base_type = self.parse_type()
+        declarations = []
+        while True:
+            line = self.current_line() if declarations else start_line
+            name = self.consume('IDENTIFIER')[1]
+            var_type = base_type + self.parse_array_suffix()
+            value = None
+            if self.at('='):
+                self.consume('OPERATOR', '=')
+                value = self.parse_initializer(var_type)
+            if 'final' in modifiers:
+                if value is None:
+                    raise self.syntax_error("Для final требуется инициализатор", line)
+                declaration = ConstantDeclaration(var_type, name, value, modifiers)
+            else:
+                declaration = VariableDeclaration(var_type, name, value, modifiers)
+            declaration._line = line
+            declarations.append(declaration)
+            if not self.at(','):
+                break
+            self.consume('DELIMITER', ',')
+        if len(declarations) == 1:
+            return declarations[0]
+        group = DeclarationGroup(declarations)
+        group._line = start_line
+        return group
 
     def parse_assignment_or_expression_no_semi(self):
         line = self.current_line()
@@ -411,11 +424,12 @@ class Parser:
         if isinstance(expression, MethodCall):
             expression._line = line
             return expression
-        if isinstance(expression, UnaryOperation) and expression.operator in ('++', '--'):
+        if isinstance(expression, ObjectCreation) or (
+                isinstance(expression, UnaryOperation) and expression.operator in ('++', '--')):
             node = ExpressionStatement(expression)
             node._line = line
             return node
-        raise self.syntax_error("Ожидалось присваивание, вызов метода или инкремент/декремент", line)
+        raise self.syntax_error("Ожидалось присваивание, вызов метода или инкремент/декремент либо создание объекта", line)
 
     @staticmethod
     def require_assignable(expression):
@@ -463,7 +477,10 @@ class Parser:
                 else:
                     if not cases:
                         raise self.syntax_error("В switch ожидалось case или default")
-                    cases[-1].statements.append(self.parse_statement())
+                    statement = self.parse_statement()
+                    cases[-1].statements.extend(
+                        statement.declarations if isinstance(statement, DeclarationGroup) else [statement]
+                    )
             self.consume('DELIMITER', '}')
         finally:
             self.switch_depth -= 1
@@ -600,6 +617,14 @@ class Parser:
         return left
 
     def parse_unary(self):
+        if self.at('(') and self.pos + 2 < len(self.tokens):
+            type_token, closing = self.tokens[self.pos + 1:self.pos + 3]
+            if type_token[0] == 'TYPE' and type_token[1] not in ('String', 'void') and closing[1] == ')':
+                line = self.current_line()
+                self.pos += 3
+                node = CastExpression(type_token[1], self.parse_unary())
+                node._line = line
+                return node
         if self.current_token() and self.current_token()[1] in ('+', '-', '!', '~', '++', '--'):
             operator = self.consume('OPERATOR')[1]
             operand = self.parse_unary()
@@ -619,6 +644,7 @@ class Parser:
         return None
 
     def parse_postfix(self):
+        line = self.current_line()
         expression = self.parse_primary()
         while self.current_token():
             if self.at('['):
@@ -641,6 +667,7 @@ class Parser:
                 self.consume('DELIMITER', ')')
                 target = self.qualified_name(expression)
                 expression = MethodCall(target if target is not None else expression, args)
+                expression._line = line
             elif self.current_token()[1] in ('++', '--'):
                 self.require_assignable(expression)
                 expression = UnaryOperation(self.consume('OPERATOR')[1], expression, postfix=True)

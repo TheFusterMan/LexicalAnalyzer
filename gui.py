@@ -193,8 +193,8 @@ class ModernTranspilerStudio(ctk.CTk):
     # ЛОГИКА ТРАНСЛЯЦИИ
     # =========================================================================
     def execute_pipeline(self):
-        code = self.src_editor.get("1.0", "end-1c").strip()
-        if not code:
+        code = self.src_editor.get("1.0", "end-1c")
+        if not code.strip():
             messagebox.showwarning("Предупреждение", "Поле исходного Java-кода пусто.")
             return
 

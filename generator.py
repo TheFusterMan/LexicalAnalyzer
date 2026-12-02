@@ -108,23 +108,85 @@ public:
 
     int nextInt() {
         int val = 0;
-        (*in) >> val;
+        if (!(*in >> val)) throw std::runtime_error("Expected an integer token");
         return val;
     }
 
     double nextDouble() {
         double val = 0.0;
-        (*in) >> val;
+        if (!(*in >> val)) throw std::runtime_error("Expected a numeric token");
         return val;
+    }
+
+    std::string next() {
+        std::string token;
+        if (!(*in >> token)) throw std::runtime_error("Expected an input token");
+        return token;
     }
 
     std::string nextLine() {
         std::string s;
-        std::getline(*in, s);
+        if (!std::getline(*in, s)) throw std::runtime_error("Expected an input line");
         if (!s.empty() && s.back() == '\\r') s.pop_back();
         return s;
     }
 };
+"""
+
+RANDOM_SUPPORT = """class JavaRandom {
+    static constexpr std::uint64_t multiplier = 0x5DEECE66DULL;
+    static constexpr std::uint64_t mask = (1ULL << 48) - 1;
+    std::uint64_t state;
+
+    std::uint32_t next31() {
+        state = (state * multiplier + 11) & mask;
+        return static_cast<std::uint32_t>(state >> 17);
+    }
+
+public:
+    JavaRandom() : JavaRandom(std::random_device{}()) {}
+    explicit JavaRandom(std::uint64_t seed) : state((seed ^ multiplier) & mask) {}
+
+    int nextInt(int bound) {
+        if (bound <= 0) throw std::invalid_argument("Random bound must be positive");
+        const auto limit = static_cast<std::uint32_t>(bound);
+        if ((limit & (limit - 1)) == 0)
+            return static_cast<int>((static_cast<std::uint64_t>(limit) * next31()) >> 31);
+        std::uint32_t bits, value;
+        do {
+            bits = next31();
+            value = bits % limit;
+        } while (bits - value + limit - 1 >= (1U << 31));
+        return static_cast<int>(value);
+    }
+};
+"""
+
+STRING_METHODS = {
+    'charAt': 'java_char_at',
+    'length': 'java_string_length',
+    'equals': 'java_string_equals',
+}
+
+STRING_METHOD_SUPPORT = {
+    'charAt': """inline char java_char_at(const std::string& text, int index) {
+    return text.at(index);
+}""",
+    'length': """inline int java_string_length(const std::string& text) {
+    return static_cast<int>(text.size());
+}""",
+    'equals': """inline bool java_string_equals(const std::string& text, const std::string& other) {
+    return text == other;
+}""",
+}
+
+FLOAT_CAST_SUPPORT = """template <typename T, typename F>
+T java_float_to_integral(F value) {
+    if (std::isnan(value)) return 0;
+    if (value >= static_cast<F>(std::numeric_limits<T>::max())) return std::numeric_limits<T>::max();
+    if (value <= static_cast<F>(std::numeric_limits<T>::min())) return std::numeric_limits<T>::min();
+    return static_cast<T>(value);
+}
 """
 
 STRING_CONCAT_SUPPORT = """template <typename T>
@@ -141,6 +203,24 @@ std::string java_to_str(const T& val) {
 
 inline std::string java_to_str(const char* val) {
     return std::string(val);
+}
+"""
+
+FLOAT_STRING_SUPPORT = """template <typename T>
+std::string java_float_to_str(T value) {
+    if (std::isnan(value)) return "NaN";
+    if (std::isinf(value)) return std::signbit(value) ? "-Infinity" : "Infinity";
+    const auto magnitude = std::abs(value);
+    const bool scientific = magnitude != 0 && (magnitude < 1e-3 || magnitude >= 1e7);
+    char buffer[64];
+    const auto format = scientific ? std::chars_format::scientific : std::chars_format::fixed;
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value, format);
+    std::string text(buffer, result.ptr);
+    const auto exponent = text.find('e');
+    std::string mantissa = text.substr(0, exponent);
+    if (mantissa.find('.') == std::string::npos) mantissa += ".0";
+    if (scientific) return mantissa + "E" + std::to_string(std::stoi(text.substr(exponent + 1)));
+    return mantissa;
 }
 """
 
@@ -161,18 +241,29 @@ T& java_unsigned_shift_assign(T& value, U count) {
 
 
 class Generator:
+    CPP_KEYWORDS = set("""
+        alignas alignof and and_eq asm auto bitand bitor bool break case catch char
+        char16_t char32_t class compl const constexpr const_cast continue decltype
+        default delete do double dynamic_cast else enum explicit export extern false
+        float for friend goto if inline int long mutable namespace new noexcept not
+        not_eq nullptr operator or or_eq private protected public register reinterpret_cast
+        return short signed sizeof static static_assert static_cast struct switch template
+        this thread_local throw true try typedef typeid typename union unsigned using
+        virtual void volatile wchar_t while xor xor_eq
+    """.split())
     TYPE_MAP = {
         'int': 'int',
         'boolean': 'bool',
         'byte': 'signed char',
         'short': 'short',
-        'long': 'long',
+        'long': 'std::int64_t',
         'float': 'float',
         'double': 'double',
         'char': 'char',
         'String': 'string',
         'void': 'void',
         'Scanner': 'JavaScanner',
+        'Random': 'JavaRandom',
     }
 
     def __init__(self):
@@ -184,11 +275,17 @@ class Generator:
         self.needs_arrays = False
         self.needs_list = False
         self.needs_scanner = False
+        self.needs_random = False
+        self.needs_cstdint = False
+        self.needs_float_cast = False
+        self.needs_float_string = False
+        self.string_methods = set()
         self.needs_string_concat = False
         self.needs_cstdlib = False
         self.needs_unsigned_shift = False
         self.in_main = False
         self.reserved_names = set()
+        self.cpp_names = {}
         self.temporary_index = 0
         self.user_classes = set()
         self.var_types = {}
@@ -210,10 +307,16 @@ class Generator:
             self.needs_iostream = True
             self.needs_string = True
             return 'JavaScanner'
+        if java_type == 'Random':
+            self.needs_random = True
+        if java_type == 'long':
+            self.needs_cstdint = True
         if java_type in self.user_classes:
             self.needs_arrays = True  # для <memory>
-            return f"std::shared_ptr<{java_type}>"
-        mapped = self.TYPE_MAP.get(java_type, java_type)
+            return f"std::shared_ptr<{self.cpp_name(java_type)}>"
+        mapped = self.TYPE_MAP.get(java_type)
+        if mapped is None:
+            return self.cpp_name(java_type)
         if mapped == 'string':
             self.needs_string = True
         return mapped
@@ -237,8 +340,8 @@ class Generator:
         return self.generate(node if isinstance(node, Block) else Block([node]))
 
     def method_signature(self, node):
-        params = ', '.join(f"{self.map_type(param.var_type)} {param.name}" for param in node.params)
-        return f"{self.map_type(node.return_type)} {node.name}({params})"
+        params = ', '.join(f"{self.map_type(param.var_type)} {self.cpp_name(param.name)}" for param in node.params)
+        return f"{self.map_type(node.return_type)} {self.cpp_name(node.name)}({params})"
 
     def reserve_names(self, node):
         if isinstance(node, str):
@@ -256,6 +359,13 @@ class Generator:
             if name not in self.reserved_names:
                 self.reserved_names.add(name)
                 return name
+
+    def cpp_name(self, name):
+        if name not in self.CPP_KEYWORDS:
+            return name
+        if name not in self.cpp_names:
+            self.cpp_names[name] = self.temporary_name(f'java_{name}')
+        return self.cpp_names[name]
 
     def generate_initializer(self, node, java_type):
         if isinstance(node, ObjectCreation) and node.class_name == 'ArrayList' and not node.type_args:
@@ -347,7 +457,7 @@ class Generator:
 
         body_lines = []
         if helper_classes:
-            body_lines.append('\n'.join(f"class {c.name};" for c in helper_classes))
+            body_lines.append('\n'.join(f"class {self.cpp_name(c.name)};" for c in helper_classes))
             for helper in helper_classes:
                 body_lines.append(self.gen_oop_class(helper))
 
@@ -374,10 +484,20 @@ class Generator:
             headers.append("#include <cstdlib>")
         if self.needs_string_concat:
             headers.append("#include <sstream>")
+        if self.needs_float_string:
+            headers.append("#include <charconv>")
+        if self.needs_float_cast:
+            headers.append("#include <limits>")
+        if self.needs_cstdint or self.needs_random:
+            headers.append("#include <cstdint>")
+        if self.needs_random:
+            headers.append("#include <random>")
         if self.needs_arrays or self.needs_list:
             headers.extend(["#include <vector>", "#include <memory>"])
         if self.needs_arrays:
-            headers.extend(["#include <initializer_list>", "#include <stdexcept>"])
+            headers.append("#include <initializer_list>")
+        if self.needs_arrays or self.needs_scanner or self.needs_random:
+            headers.append("#include <stdexcept>")
         if self.needs_list:
             headers.append("#include <algorithm>")
         if self.needs_arrays or self.needs_unsigned_shift or self.needs_string_concat:
@@ -400,13 +520,22 @@ class Generator:
             support += LIST_SUPPORT + "\n"
         if self.needs_scanner:
             support += SCANNER_SUPPORT + "\n"
+        if self.needs_random:
+            support += RANDOM_SUPPORT + "\n"
+        if self.needs_float_cast:
+            support += FLOAT_CAST_SUPPORT + "\n"
+        if self.needs_float_string:
+            support += FLOAT_STRING_SUPPORT + "\n"
+        for method in sorted(self.string_methods):
+            support += STRING_METHOD_SUPPORT[method] + "\n\n"
         if self.needs_unsigned_shift:
             support += UNSIGNED_SHIFT_SUPPORT + "\n"
 
         return header_code + support + "\n".join(body_lines)
 
     def gen_oop_class(self, node: ClassDeclaration) -> str:
-        lines = [f"class {node.name} {{"]
+        name = self.cpp_name(node.name)
+        lines = [f"class {name} {{"]
         private_members = []
         public_members = []
 
@@ -437,7 +566,7 @@ class Generator:
             self.needs_iostream = True
             self.needs_arrays = True
             lines.append(
-                f"\ninline std::ostream& operator<<(std::ostream& os, const std::shared_ptr<{node.name}>& obj) {{\n"
+                f"\ninline std::ostream& operator<<(std::ostream& os, const std::shared_ptr<{name}>& obj) {{\n"
                 f"    if (!obj) return os << \"null\";\n"
                 f"    return os << obj->toString();\n"
                 f"}}"
@@ -454,8 +583,7 @@ class Generator:
         if node.path == "java.util.ArrayList":
             self.needs_list = True
             return ""
-        if node.path == "java.util.Scanner":
-            self.needs_scanner = True
+        if node.path in ("java.util.Scanner", "java.util.Random"):
             return ""
         return f"// Import: {node.path}\n"
 
@@ -484,9 +612,9 @@ class Generator:
     def gen_ConstructorDeclaration(self, node: ConstructorDeclaration) -> str:
         for p in node.params:
             self.var_types[p.name] = p.var_type
-        params = ', '.join(f"{self.map_type(param.var_type)} {param.name}" for param in node.params)
+        params = ', '.join(f"{self.map_type(param.var_type)} {self.cpp_name(param.name)}" for param in node.params)
         body = self.generate(node.body)
-        return f"{self.indent()}{node.name}({params}) {body}\n"
+        return f"{self.indent()}{self.cpp_name(node.name)}({params}) {body}\n"
 
     def gen_MethodDeclaration(self, node: MethodDeclaration) -> str:
         for p in node.params:
@@ -513,11 +641,12 @@ class Generator:
             index = self.temporary_name('java_arg_index')
             header = f'int main(int {argc}, char* {argv}[]) '
             param = node.params[0]
+            name = self.cpp_name(param.name)
             array_type = self.map_type(param.var_type)
             body_lines.extend([
-                f"{self.indent()}{array_type} {param.name}({argc} - 1);",
+                f"{self.indent()}{array_type} {name}({argc} - 1);",
                 f"{self.indent()}for (int {index} = 1; {index} < {argc}; ++{index}) {{",
-                f"{self.indent()}    {param.name}[{index} - 1] = {argv}[{index}];",
+                f"{self.indent()}    {name}[{index} - 1] = {argv}[{index}];",
                 f"{self.indent()}}}",
             ])
         has_return = False
@@ -558,6 +687,9 @@ class Generator:
         return f"{self.indent()}do {body} while ({cond});"
 
     def gen_ForStatement(self, node: ForStatement) -> str:
+        if isinstance(node.init, DeclarationGroup):
+            loop = ForStatement(None, node.condition, node.update, node.body)
+            return self.generate_statement(Block([node.init, loop]))
         init_str = self.generate(node.init).strip().rstrip(";\n ") if node.init else ""
         cond_str = self.generate(node.condition).strip() if node.condition else ""
         upd_str = self.generate(node.update).strip().rstrip(";\n ") if node.update else ""
@@ -569,7 +701,7 @@ class Generator:
         cpp_type = self.map_type(node.var_type)
         iterable_code = self.generate(node.iterable)
         body = self.generate_body(node.body)
-        return f"{self.indent()}for ({cpp_type} {node.var_name} : {iterable_code}) {body}"
+        return f"{self.indent()}for ({cpp_type} {self.cpp_name(node.var_name)} : {iterable_code}) {body}"
 
     def gen_IfStatement(self, node: IfStatement) -> str:
         cond = self.generate(node.condition)
@@ -587,7 +719,7 @@ class Generator:
         selector = self.temporary_name('java_switch_value')
         match = self.temporary_name('java_switch_case')
         value = self.generate(node.expression)
-        if isinstance(node.expression, StringLiteral):
+        if self._is_string_op(node.expression):
             self.needs_string = True
             value = f'std::string({value})'
         lines = [f"{self.indent()}{{"]
@@ -598,7 +730,8 @@ class Generator:
             if isinstance(declaration, ConstantDeclaration) and self.is_literal_constant(declaration.value):
                 lines.append(self.generate(declaration))
             else:
-                lines.append(f"{self.indent()}{self.map_type(declaration.var_type)} {declaration.name};")
+                name = self.cpp_name(declaration.name)
+                lines.append(f"{self.indent()}{self.map_type(declaration.var_type)} {name};")
 
         local_constants = {stmt.name: stmt.value for stmt in declarations
                            if isinstance(stmt, ConstantDeclaration)}
@@ -622,10 +755,14 @@ class Generator:
                                         and self.is_literal_constant(statement.value))
                     if statement.value is not None and not hoisted_constant:
                         value = self.generate_initializer(statement.value, statement.var_type)
-                        lines.append(f"{self.indent()}{statement.name} = {value};")
+                        lines.append(f"{self.indent()}{self.cpp_name(statement.name)} = {value};")
                 else:
                     lines.append(self.generate_statement(statement))
-            lines.append(f"{self.indent()};")
+            last = case.statements[-1] if case.statements else None
+            if index == len(node.cases) - 1:
+                lines.append(f"{self.indent()};")
+            elif last is not None and not isinstance(last, (BreakStatement, ReturnStatement, ContinueStatement)):
+                lines.append(f"{self.indent()}[[fallthrough]];")
             self.indent_level -= 1
         self.indent_level -= 1
         lines.append(f"{self.indent()}}}")
@@ -659,20 +796,24 @@ class Generator:
     def gen_VariableDeclaration(self, node: VariableDeclaration) -> str:
         self.var_types[node.name] = node.var_type
         var_type = self.map_type(node.var_type)
+        name = self.cpp_name(node.name)
         if node.value:
             val = self.generate_initializer(node.value, node.var_type)
-            return f"{self.indent()}{var_type} {node.name} = {val};"
-        return f"{self.indent()}{var_type} {node.name};"
+            return f"{self.indent()}{var_type} {name} = {val};"
+        return f"{self.indent()}{var_type} {name};"
+
+    def gen_DeclarationGroup(self, node: DeclarationGroup) -> str:
+        return '\n'.join(self.generate(declaration) for declaration in node.declarations)
 
     def gen_ConstantDeclaration(self, node: ConstantDeclaration) -> str:
         self.var_types[node.name] = node.var_type
         var_type = self.map_type(node.var_type)
         val = self.generate_initializer(node.value, node.var_type)
-        return f"{self.indent()}const {var_type} {node.name} = {val};"
+        return f"{self.indent()}[[maybe_unused]] const {var_type} {self.cpp_name(node.name)} = {val};"
 
     def gen_Assignment(self, node: Assignment) -> str:
         val = self.generate(node.value)
-        target = node.target if isinstance(node.target, str) else self.generate(node.target)
+        target = self.cpp_name(node.target) if isinstance(node.target, str) else self.generate(node.target)
         if node.operator == '>>>=':
             self.needs_unsigned_shift = True
             return f"{self.indent()}java_unsigned_shift_assign({target}, {val});"
@@ -687,13 +828,15 @@ class Generator:
         return f"{self.indent()}return 0;" if self.in_main else f"{self.indent()}return;"
 
     def _is_string_op(self, node):
+        if hasattr(node, '_java_type'):
+            return node._java_type == 'String'
         if isinstance(node, StringLiteral):
             return True
         if isinstance(node, Identifier) and self.var_types.get(node.name) == 'String':
             return True
         if isinstance(node, MethodCall) and isinstance(node.target, str):
             ret = self.method_return_types.get(node.target)
-            if ret == 'String' or node.target.endswith('.toString') or node.target.endswith('.nextLine'):
+            if ret == 'String' or node.target.endswith(('.toString', '.nextLine', '.next')):
                 return True
         if isinstance(node, BinaryOperation) and node.operator == '+':
             return self._is_string_op(node.left) or self._is_string_op(node.right)
@@ -702,7 +845,16 @@ class Generator:
     def _flatten_cout_args(self, node):
         if isinstance(node, BinaryOperation) and node.operator == '+' and self._is_string_op(node):
             return self._flatten_cout_args(node.left) + self._flatten_cout_args(node.right)
-        return [self.generate(node)]
+        return [self.generate_printable(node)]
+
+    def generate_printable(self, node, convert=False):
+        code = self.generate(node)
+        if getattr(node, '_java_type', None) in ('float', 'double'):
+            self.needs_float_string = True
+            self.needs_string = True
+            self.needs_cmath = True
+            return f"java_float_to_str({code})"
+        return f"java_to_str({code})" if convert else code
 
     def _flatten_str_concat(self, node):
         if isinstance(node, BinaryOperation) and node.operator == '+' and self._is_string_op(node):
@@ -731,13 +883,30 @@ class Generator:
                 return f"std::{node.target[5:]}({args_code})"
             if '.' in node.target:
                 obj_name, method_name = node.target.rsplit('.', 1)
-                if self.var_types.get(obj_name) in self.user_classes:
-                    return f"{obj_name}->{method_name}({args_code})"
-                return f"{obj_name}.{method_name}({args_code})"
-            return f"{node.target}({args_code})"
+                obj_type = getattr(node, '_receiver_type', self.var_types.get(obj_name))
+                receiver = '.'.join(self.cpp_name(part) for part in obj_name.split('.'))
+                return self.generate_receiver_call(receiver, obj_type, method_name, args_code)
+            return f"{self.cpp_name(node.target)}({args_code})"
 
+        if isinstance(node.target, MemberAccess):
+            receiver = node.target.target
+            obj_type = getattr(node, '_receiver_type', None)
+            if obj_type is None and self._is_string_op(receiver):
+                obj_type = 'String'
+            op = '->' if self.is_user_class_expr(receiver) else '.'
+            return self.generate_receiver_call(self.generate(receiver), obj_type, node.target.member, args_code, op)
         target = self.generate(node.target)
         return f"{target}({args_code})"
+
+    def generate_receiver_call(self, receiver, obj_type, method, args, op='.'):
+        if obj_type == 'String' and method in STRING_METHODS:
+            self.needs_string = True
+            self.string_methods.add(method)
+            arguments = f"{receiver}, {args}" if args else receiver
+            return f"{STRING_METHODS[method]}({arguments})"
+        if obj_type in self.user_classes:
+            op = '->'
+        return f"{receiver}{op}{self.cpp_name(method)}({args})"
 
     # ==================== Выражения и литералы ====================
 
@@ -754,16 +923,22 @@ class Generator:
             )
             return f"JavaScanner({args_code})"
 
+        if node.class_name == 'Random':
+            mapped = self.map_type('Random')
+            args_code = ", ".join(self.generate(arg) for arg in node.args)
+            return f"{mapped}({args_code})"
+
         if node.class_name == 'ArrayList':
             self.needs_list = True
             inner = ', '.join(self.map_type(t) for t in node.type_args)
             return f"JavaList<{inner}>()"
 
         args_code = ", ".join(self.generate(arg) for arg in node.args)
+        name = self.cpp_name(node.class_name)
         if node.class_name in self.user_classes:
             self.needs_arrays = True
-            return f"std::make_shared<{node.class_name}>({args_code})"
-        return f"{node.class_name}({args_code})"
+            return f"std::make_shared<{name}>({args_code})"
+        return f"{name}({args_code})"
 
     def gen_ThisExpression(self, node: ThisExpression) -> str:
         return "this"
@@ -779,7 +954,7 @@ class Generator:
             self.needs_string_concat = True
             self.needs_string = True
             parts = self._flatten_str_concat(node)
-            converted = [f"java_to_str({self.generate(p)})" for p in parts]
+            converted = [self.generate_printable(p, convert=True) for p in parts]
             return f"({' + '.join(converted)})"
 
         left = self.generate(node.left)
@@ -797,6 +972,19 @@ class Generator:
             return f"{node.operator}{operand}"
         return f"({node.operator}{operand})"
 
+    def gen_CastExpression(self, node: CastExpression) -> str:
+        target = self.map_type(node.target_type)
+        operand = self.generate(node.operand)
+        if node.target_type in ('byte', 'short', 'char', 'int', 'long') and getattr(
+                node.operand, '_java_type', None) in ('float', 'double'):
+            self.needs_float_cast = True
+            self.needs_cmath = True
+            intermediate = target if node.target_type == 'long' else 'int'
+            operand = f"java_float_to_integral<{intermediate}>({operand})"
+            if intermediate == target:
+                return operand
+        return f"static_cast<{target}>({operand})"
+
     def gen_ArrayAccess(self, node: ArrayAccess) -> str:
         return f"{self.generate(node.array)}[{self.generate(node.index)}]"
 
@@ -807,7 +995,7 @@ class Generator:
         if node.member == 'length':
             return f"{target}.length()"
         op = '->' if self.is_user_class_expr(node.target) else '.'
-        return f"{target}{op}{node.member}"
+        return f"{target}{op}{self.cpp_name(node.member)}"
 
     def gen_ArrayCreation(self, node: ArrayCreation) -> str:
         java_type = node.element_type + '[]' * len(node.dimensions)
@@ -831,4 +1019,4 @@ class Generator:
         return node.value
 
     def gen_Identifier(self, node: Identifier) -> str:
-        return node.name
+        return self.cpp_name(node.name)

@@ -50,6 +50,18 @@ class SymbolTable:
 
 class SemanticAnalyzer:
     NUMERIC_TYPES: Set[str] = {'byte', 'short', 'int', 'long', 'float', 'double'}
+    ARRAY_INDEX_TYPES = {'byte', 'short', 'char', 'int'}
+    BUILTIN_METHODS = {
+        "Scanner": {
+            "nextInt": ("int", ()), "nextDouble": ("double", ()),
+            "nextLine": ("String", ()), "next": ("String", ()),
+        },
+        "Random": {"nextInt": ("int", ("int",))},
+        "String": {
+            "charAt": ("char", ("int",)), "length": ("int", ()),
+            "equals": ("boolean", ("String",)),
+        },
+    }
 
     def __init__(self):
         self.symbols = SymbolTable()
@@ -75,7 +87,10 @@ class SemanticAnalyzer:
         try:
             method_name = f"visit_{node.__class__.__name__}"
             visitor = getattr(self, method_name, self.generic_visit)
-            return visitor(node)
+            result = visitor(node)
+            if isinstance(result, str):
+                node._java_type = result
+            return result
         except SemanticError as e:
             msg = str(e)
             if self.current_line is not None and not msg.startswith("Строка "):
@@ -176,6 +191,10 @@ class SemanticAnalyzer:
                 )
 
         self.symbols.define(Symbol(name=node.name, type_name=node.var_type, kind="variable"))
+
+    def visit_DeclarationGroup(self, node: DeclarationGroup):
+        for declaration in node.declarations:
+            self.visit(declaration)
 
     def visit_ConstantDeclaration(self, node: ConstantDeclaration):
         val_type = self.visit(node.value)
@@ -293,8 +312,6 @@ class SemanticAnalyzer:
                 )
 
     def _resolve_method_return(self, obj_type: str, method_name: str) -> Optional[str]:
-        if obj_type == "Scanner":
-            return {"nextInt": "int", "nextDouble": "double", "nextLine": "String", "next": "String"}.get(method_name)
         if obj_type.startswith("ArrayList<") and obj_type.endswith(">"):
             elem = obj_type[10:-1].strip()
             return {"add": "boolean", "isEmpty": "boolean", "remove": "boolean", "size": "int", "get": elem}.get(method_name)
@@ -304,6 +321,28 @@ class SemanticAnalyzer:
             m = self.classes[obj_type].methods.get(method_name)
             return m.type_name if m else None
         return None
+
+    def _check_arguments(self, name, args, expected):
+        if len(args) != len(expected):
+            raise SemanticError(f"'{name}': ожидалось аргументов {len(expected)}, получено {len(args)}.")
+        for arg, target in zip(args, expected):
+            source = self.visit(arg)
+            if not self._is_type_compatible(target, source):
+                raise SemanticError(f"'{name}': ожидался аргумент типа '{target}', получен '{source}'.")
+
+    def _visit_receiver_call(self, node, obj_type, method_name):
+        node._receiver_type = obj_type
+        signature = self.BUILTIN_METHODS.get(obj_type, {}).get(method_name)
+        if signature is not None:
+            ret, expected = signature
+            self._check_arguments(f"{obj_type}.{method_name}", node.args, expected)
+            return ret
+        ret = self._resolve_method_return(obj_type, method_name)
+        if ret is None:
+            raise SemanticError(f"Метод '{method_name}' не найден у типа '{obj_type}'.")
+        for arg in node.args:
+            self.visit(arg)
+        return ret
 
     def visit_MethodCall(self, node: MethodCall):
         if isinstance(node.target, str):
@@ -327,27 +366,28 @@ class SemanticAnalyzer:
                 obj_name, method_name = node.target.rsplit(".", 1)
                 obj_sym = self.symbols.resolve(obj_name)
                 if obj_sym:
-                    ret = self._resolve_method_return(obj_sym.type_name, method_name)
-                    if ret is not None:
-                        for arg in node.args:
-                            self.visit(arg)
-                        return ret
+                    return self._visit_receiver_call(node, obj_sym.type_name, method_name)
 
             raise SemanticError(f"Вызов необъявленного метода '{node.target}'.")
 
-        for arg in node.args:
-            self.visit(arg)
-        return "void"
+        if isinstance(node.target, MemberAccess):
+            obj_type = self.visit(node.target.target)
+            return self._visit_receiver_call(node, obj_type, node.target.member)
+        raise SemanticError("Ожидалось имя вызываемого метода.")
 
     def visit_ObjectCreation(self, node: ObjectCreation) -> str:
+        if node.class_name in ("Scanner", "Random"):
+            if node.type_args:
+                raise SemanticError(f"Класс '{node.class_name}' не принимает параметры типа.")
+            expected = ("InputStream",) if node.class_name == "Scanner" else (("long",) if node.args else ())
+            self._check_arguments(node.class_name, node.args, expected)
+            return node.class_name
         for arg in node.args:
             self.visit(arg)
         if node.class_name == "ArrayList":
             if node.type_args:
                 return f"ArrayList<{', '.join(node.type_args)}>"
             return "ArrayList<>"
-        if node.class_name == "Scanner":
-            return "Scanner"
         if node.class_name in self.classes:
             return node.class_name
         raise SemanticError(f"Неизвестный класс '{node.class_name}'.")
@@ -407,7 +447,14 @@ class SemanticAnalyzer:
         return "int"
 
     def visit_NumberLiteral(self, node: NumberLiteral) -> str:
-        return "double" if '.' in node.value else "int"
+        return "double" if '.' in node.value or 'e' in node.value.lower() else "int"
+
+    def visit_CastExpression(self, node: CastExpression) -> str:
+        source = self.visit(node.operand)
+        numeric = self.NUMERIC_TYPES | {"char"}
+        if source == node.target_type == "boolean" or source in numeric and node.target_type in numeric:
+            return node.target_type
+        raise SemanticError(f"Нельзя привести тип '{source}' к типу '{node.target_type}'.")
 
     def visit_StringLiteral(self, node: StringLiteral) -> str:
         return "String"
@@ -433,7 +480,7 @@ class SemanticAnalyzer:
         for dim in node.dimensions:
             if dim is not None:
                 dim_type = self.visit(dim)
-                if dim_type not in self.NUMERIC_TYPES:
+                if dim_type not in self.ARRAY_INDEX_TYPES:
                     raise SemanticError("Размерность массива должна быть целым числом.")
         if node.initializer:
             return self.visit(node.initializer)
@@ -442,8 +489,8 @@ class SemanticAnalyzer:
     def visit_ArrayAccess(self, node: ArrayAccess) -> str:
         arr_type = self.visit(node.array)
         idx_type = self.visit(node.index)
-        if idx_type not in self.NUMERIC_TYPES:
-            raise SemanticError("Индекс массива должен быть числом.")
+        if idx_type not in self.ARRAY_INDEX_TYPES:
+            raise SemanticError("Индекс массива должен быть целым числом типа int или более узкого типа.")
         if not arr_type.endswith("[]"):
             raise SemanticError(f"Попытка индексации переменной не-массива типа '{arr_type}'.")
         return arr_type[:-2]
@@ -495,6 +542,8 @@ class SemanticAnalyzer:
         if target == source:
             return True
         if target.startswith("ArrayList<") and source == "ArrayList<>":
+            return True
+        if source == "char" and target in {"int", "long", "float", "double"}:
             return True
         if target in self.NUMERIC_TYPES and source in self.NUMERIC_TYPES:
             type_order = ['byte', 'short', 'int', 'long', 'float', 'double']

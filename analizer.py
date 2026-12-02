@@ -16,7 +16,7 @@ class Analizer:
             'ANNOTATION': r'@[a-zA-Z_][a-zA-Z0-9_]*',
             'STRING_LITERAL': r'"(?:\\.|[^"\\])*"',
             'CHAR_LITERAL': r"'(?:\\.|[^'\\])'",
-            'NUMBER': r'\b\d+(\.\d+)?([eE][+-]?\d+)?\b',
+            'NUMBER': r'(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?(?![\w])',
             'BOOLEAN_LITERAL': r'\b(true|false)\b',
 
             'IDENTIFIER': r'\b[a-zA-Z_][a-zA-Z0-9_]*\b',
